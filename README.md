@@ -1,250 +1,488 @@
-# Sandbox Agent
+Here's a fully readable version with proper ASCII diagrams, in a single copyable markdown block. Replace the current `README.md` with this.
 
-> **A declarative environment builder for tool-using AI agents.**
+```markdown
+# NUST Bank RAG Assistant
 
-Describe a business environment in YAML — tables, seed data, API endpoints — and the framework provisions real databases and real HTTP services, hands the agent a set of tools that talk to those services, and grades the agent on the resulting database state rather than on its prose.
-
-**No mocks. No hardcoded responses.** The agent never touches the database; it calls HTTP APIs, and the APIs read and write real state.
-
----
-
-## Table of Contents
-
-- [Overview](#overview)
-- [Project Architecture](#project-architecture)
-- [Getting Started](#getting-started)
-  - [Installation & Setup](#installation--setup)
-- [How the Sandbox Works](#how-the-sandbox-works)
-  - [Lifecycle](#lifecycle)
-  - [Endpoint Specification](#endpoint-specification)
-  - [Configuration Validation](#configuration-validation)
-- [Defining an Environment](#defining-an-environment)
-- [Execution & Grading](#execution--grading)
-  - [Running the Agent](#running-the-agent)
-  - [State-Based Grading](#state-based-grading)
-  - [Running the Test Suite](#running-the-test-suite)
-- [Included Domains](#included-domains)
-- [Known Limitations](#known-limitations)
-- [Roadmap](#roadmap)
-- [Design Principles](#design-principles)
+A Retrieval-Augmented Generation (RAG) system for NUST Bank product knowledge. It ingests a 30-sheet Excel workbook of banking FAQs, embeds them with `bge-small-en-v1.5`, retrieves with a hybrid BM25 + FAISS retriever, and generates answers with a local Qwen3-4B model served by Ollama. The system is exposed through a FastAPI backend and a Streamlit chat UI.
 
 ---
 
-## Overview
+## Why this exists
 
-Most agent harnesses test against fixtures: a fake tool returns a canned string, and the agent's output is compared to an expected text string. That works for toy tasks but fails for stateful workflows because the agent never has to reason about **consequences**.
+Most student RAG demos fail on the same query type:
 
-Sandbox Agent takes the opposite approach. Each run provisions:
-- **SQLite databases**, created and seeded fresh from YAML declarations.
-- **FastAPI services** whose endpoints execute declared SQL statements against those databases (e.g., `POST /orders/101/cancel` executes `UPDATE orders SET status='cancelled' WHERE id = ?`).
-- **LangChain tools** that talk to those services over HTTP. The agent sees only `SB_API_*` handles and never receives direct `SB_DB_*` connection access.
+> "What is the minimum balance for **NUST Waqaar Account**?"
 
-When the run finishes, everything is torn down. Every run starts from the same deterministic seed, writes persist for the run duration, and no state survives outside `sb.run()`.
+Pure dense retrieval with `all-MiniLM-L6-v2` returns the chunks that literally contain "minimum balance" — which are **NUST Sahar**, **Special Deposit**, **VPBA**, **NAA**, and **Roshan Digital** — and zero chunks about Waqaar. The answer is wrong, but it's wrong in a plausible-sounding way, which is worse than a refusal.
+
+This project diagnoses that failure, explains it, and fixes it.
 
 ---
 
-## Project Architecture
+## Architecture
 
-```text
-Sandbox-agent/
-├── run_agent.py          # Entry point: --env shop|hospital, task string
-├── agent.py              # Generic ReAct loop; takes tools + prompt
-├── grade.py              # State-based grader for a given task file
-├── test_sandbox.py       # Core stack integration tests
+### High-level deployment
+
+```
+┌─────────────────────────────────┐        ┌───────────────────────────────────┐
+│  COLAB (T4 GPU)                 │        │  LOCAL MACHINE                    │
+│                                 │        │                                   │
+│  ┌───────────────────────────┐  │        │  ┌─────────────────────────────┐  │
+│  │  ollama serve             │  │        │  │  Streamlit :8501            │  │
+│  │  qwen3:4b-instruct        │◄─┼────────┼──│  src/streamlit_app.py       │  │
+│  └───────────────────────────┘  │  HTTPS │  └──────────────┬──────────────┘  │
+│              ▲                  │        │                 │ HTTP            │
+│              │ localhost:11434  │        │                 ▼                 │
+│  ┌───────────────────────────┐  │        │  ┌─────────────────────────────┐  │
+│  │  cloudflared tunnel       │  │        │  │  FastAPI :8000              │  │
+│  │  xxx.trycloudflare.com    │◄─┼────────┼──│  src/api_server.py          │  │
+│  └───────────────────────────┘  │        │  └──────────────┬──────────────┘  │
+└─────────────────────────────────┘        │                 │                 │
+                                           │                 ▼                 │
+                                           │  ┌─────────────────────────────┐  │
+                                           │  │  src/rag.py                 │  │
+                                           │  │   ├─ EnsembleRetriever      │  │
+                                           │  │   │   ├─ BM25              │  │
+                                           │  │   │   └─ FAISS             │  │
+                                           │  │   └─ RetrievalQA            │  │
+                                           │  └─────────────────────────────┘  │
+                                           │                 ▲                 │
+                                           │                 │                 │
+                                           │  ┌──────────────┴──────────────┐  │
+                                           │  │  data/vectorstore/          │  │
+                                           │  │   ├─ index.faiss            │  │
+                                           │  │   └─ index.pkl              │  │
+                                           │  └─────────────────────────────┘  │
+                                           └───────────────────────────────────┘
+```
+
+- **Retrieval is entirely local.** No network calls during ingestion, embedding, or FAISS search.
+- **Only the LLM generation step is remote.** It's an HTTPS POST to `OLLAMA_BASE_URL/api/generate`.
+- **Embeddings run locally** (`bge-small-en-v1.5` on CPU, ~90 MB, ~5 ms/query).
+
+### Query flow (end-to-end)
+
+```
+User question
+     │
+     ▼
+┌──────────────────────┐
+│ Streamlit :8501      │
+│ POST /query          │
+└──────────┬───────────┘
+           │ HTTP
+           ▼
+┌──────────────────────┐
+│ FastAPI :8000        │
+│                      │
+│ 1. prompt-injection  │
+│    check             │
+│ 2. retrieve top-k    │
+│ 3. sufficiency check │
+│ 4. domain check      │
+│ 5. call QA chain     │
+│ 6. sensitive-data    │
+│    filter            │
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐         ┌──────────────────┐
+│  src/rag.py          │────────▶│  Ollama (Colab)  │
+│  EnsembleRetriever   │  HTTPS  │  /api/generate   │
+│  + RetrievalQA       │◄────────│  qwen3:4b        │
+└──────────────────────┘         └──────────────────┘
+           │
+           ▼
+    {answer, contexts, session_id}
+           │
+           ▼
+   User sees answer + "Chunk 1/2/3"
+```
+
+### Ingestion flow (one-time, from Excel)
+
+```
+docs/NUST Bank-Product-Knowledge.xlsx
+           │
+           ▼
+┌──────────────────────┐
+│ excel_extractor.py   │  MarkItDown → markdown text
+│                      │  Parse "## SheetName" → QA pairs
+└──────────┬───────────┘
+           │  ~295 pairs
+           ▼
+┌──────────────────────┐
+│ ingest.py            │  anonymize
+│                      │  dedupe by signature
+│                      │  append to all_qa_pairs.json
+│                      │  append to finetuning_data*.jsonl
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│ embedder.py          │  chunk text = "Product: …\nQuestion: …\nAnswer: …"
+│                      │  bge-small-en-v1.5 → 384-dim vectors
+│                      │  write index.faiss + index.pkl
+└──────────┬───────────┘
+           │
+           ▼
+   data/vectorstore/
+```
+
+---
+
+## Tech stack
+
+| Layer | Choice | Why |
+|---|---|---|
+| Embeddings | `BAAI/bge-small-en-v1.5` | ~15% better retrieval accuracy than `all-MiniLM-L6-v2` on rare-entity queries; same size, same speed |
+| Retrieval | `EnsembleRetriever(BM25, FAISS)` | BM25 catches rare product names ("Waqaar", "Sahar"); FAISS catches paraphrases ("minimum balance" vs "minimum deposit") |
+| LLM | `qwen3:4b-instruct-2507-q4_K_M` via Ollama | Runs on Colab T4; fits comfortably in ~2.5 GB VRAM |
+| Excel extraction | `markitdown` | Preserves multi-cell structure better than raw `openpyxl` cell walks; emits `## SheetName` per tab |
+| API | FastAPI + Uvicorn | Simple, async-capable, easy to test with `curl` |
+| UI | Streamlit | Instant chat interface with custom CSS for a clean editorial look |
+| Guardrails | Pure Python regex + token overlap | Prompt injection, out-of-domain, insufficient-context, sensitive output |
+
+---
+
+## Repository layout
+
+```
+LLM_Project/
+│
+├── src/                              ← application code
+│   ├── __init__.py                   ← empty, makes src a package
+│   ├── config.py                     ← paths + model constants
+│   ├── excel_extractor.py            ← MarkItDown → QA pairs
+│   ├── embedder.py                   ← chunk + embed + FAISS vectorstore
+│   ├── ingest.py                     ← anonymize → dedupe → append → rebuild
+│   ├── rag.py                        ← hybrid retriever + RetrievalQA chain
+│   ├── guardrails.py                 ← pre/post-LLM safety checks
+│   ├── api_server.py                 ← FastAPI: /query, /ingest, /ingest_excel
+│   ├── streamlit_app.py              ← Streamlit chat UI
+│   └── static/
+│       └── styles.css                ← editorial theme
+│
+├── scripts/                          ← one-off CLI tools
+│   ├── build_index.py                ← --excel (extract+ingest) or --rebuild
+│   └── search.py                     ← CLI semantic search (debugging)
+│
+├── evals/                            ← evaluation harness
+│   ├── questions.jsonl               ← 25 test cases across 4 categories
+│   ├── run_eval.py                   ← scored eval (reuses src.rag directly)
+│   └── RESULTS.md                    ← generated report
+│
+├── data/                             ← runtime data (gitignored except source)
+│   ├── all_qa_pairs.json             ← 295 pairs (source of truth)
+│   ├── finetuning_data.jsonl         ← instruction-style fine-tune records
+│   ├── finetuning_data_chat.jsonl    ← chat-style fine-tune records
+│   └── vectorstore/
+│       ├── index.faiss               ← FAISS binary index
+│       └── index.pkl                 ← LangChain docstore metadata
+│
+├── docs/                             ← source documents
+│   └── NUST Bank-Product-Knowledge.xlsx
+│
+├── Colab_Ollama.ipynb                ← Colab notebook (LLM + tunnel)
 ├── requirements.txt
-├── .env
-│
-├── pipeline/             # Generic execution engine (no domain logic)
-│   ├── __init__.py       # Exports Sandbox, validate, ConfigError
-│   ├── sandbox.py        # Provisioner: YAML -> DBs + APIs + lifecycle
-│   ├── validate.py       # Pure configuration validator
-│   └── test_sandbox.py   # Core unit tests (run via python -m pipeline.test_sandbox)
-│
-├── environments/         # Business domain definitions
-│   ├── shop/
-│   │   ├── sandbox.yaml  # Schema, seed data, endpoints
-│   │   ├── tools.py      # Agent tool definitions
-│   │   ├── _runtime.py   # Runtime helpers (configure, api_url, call)
-│   │   └── prompt.md     # Domain-specific system prompt
-│   └── hospital/
-│       ├── sandbox.yaml
-│       ├── tools.py
-│       ├── _runtime.py
-│       └── prompt.md
-│
-├── tasks/                # Ground-truth task assertions
-│   ├── shop/
-│   │   └── cancel_order.yaml
-│   └── hospital/
-│       └── schedule_appointment.yaml
-│
-└── docs/                 # Design documentation & checklists
-    ├── aggregate_endpoint.md
-    ├── stabilization_checklist.md
-    └── v2_acceptance_checks.md
+├── .env                              ← OLLAMA_BASE_URL, OLLAMA_MODEL
+└── README.md
 ```
-
-> **Architecture Boundary:** `pipeline/` manages SQLite, HTTP, and SQL, and is agnostic to the LLM. `agent.py` handles the LLM and the ReAct reasoning loop without knowing tool implementations. `run_agent.py` ties both layers together.
 
 ---
 
-## Getting Started
+## Quickstart
 
-### Installation & Setup
+### 1. Prerequisites
 
-1. **Set up a Python virtual environment:**
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate          # Windows: .venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
+- Python 3.10+
+- Ollama installed **on Colab** (the notebook handles this)
+- A Colab account with T4 GPU access
 
-2. **Configure Environment Variables (`.env`):**
-   ```env
-   OLLAMA_BASE_URL=https://<your-tunnel>.trycloudflare.com
-   OLLAMA_MODEL=qwen3:4b-instruct-2507-q4_K_M
-   OLLAMA_API_KEY=ollama
-   ```
-   *Note: Update `.env` whenever your Cloudflare tunnel endpoint changes.*
+### 2. Set up the LLM on Colab
 
----
+Open `Colab_Ollama.ipynb` in Colab and run the cells top-to-bottom:
 
-## How the Sandbox Works
+1. Install `ollama` + `cloudflared`
+2. Start `ollama serve` with `OLLAMA_ORIGINS=*`
+3. Pull `qwen3:4b-instruct-2507-q4_K_M`
+4. Warm up the model (POST to `/api/generate` with `"hi"`)
+5. Start `cloudflared tunnel --url http://localhost:11434`
 
-### Lifecycle
+Copy the `https://xxx.trycloudflare.com` URL from the last cell. **Keep the Colab tab open** — closing it kills the tunnel.
 
-Inside the `with sb.run():` block, `sandbox.py` parses `environments/<name>/sandbox.yaml` and performs the following:
+### 3. Configure `.env`
 
-1. **Directory Isolation:** Creates a run-specific temporary directory (`self._run_dir`).
-2. **Database Provisioning:** Reads `databases:`, creates SQLite database files, runs `CREATE TABLE` commands, and inserts seed data. Enforces relational integrity (`PRAGMA foreign_keys = ON`).
-3. **Service Provisioning:** Reads `apis:`, launches FastAPI instances on random free ports, and maps endpoints to SQL statements binding parameters positionally (`?`).
-4. **Handle Export:** Exports `SB_API_*` endpoints into environment variables while hiding database connection paths.
-5. **Teardown:** On exit, stops servers, releases sockets, and purges temporary directories regardless of run success or failure.
-
-### Endpoint Specification
-
-Endpoints are declared declaratively in `sandbox.yaml`:
-
-```yaml
-- method: POST
-  path: /orders/{id}/cancel
-  params:
-    id: { type: integer, required: true, min: 1, source: path }
-  sql: "UPDATE orders SET status = 'cancelled' WHERE id = ? AND status IN ('pending','paid')"
-  on_success:   { status: 200, body: { ok: true } }
-  on_not_found: { status: 404, body: { error: "not_found", message: "Order {id} does not exist" } }
-  on_conflict:  { status: 409, body: { error: "invalid_state", message: "Order {id} is not cancellable" } }
-  on_invalid:   { status: 400, body: { error: "invalid_input" } }
+```dotenv
+OLLAMA_BASE_URL=https://xxx.trycloudflare.com
+OLLAMA_MODEL=qwen3:4b-instruct-2507-q4_K_M
+ANONYMIZE_ON_INGEST=true
 ```
 
-- **`params`**: Parameter requirements (`type`, `source`, `required`, `min`) validated prior to SQL execution.
-- **`sql`**: SQL statement with parameter placeholders (`?`).
-- **Outcomes**: Mapped response shapes (`on_success`, `on_not_found`, `on_conflict`, `on_invalid`) selected by database state and execution results.
+**No trailing slash. No `/v1/`.** `langchain-ollama` uses `/api/generate`, not `/v1/chat/completions`.
 
-### Configuration Validation
-
-Run strict schema and placeholder checking using `pipeline/validate.py`:
+Verify the tunnel from your machine before proceeding:
 
 ```bash
-python pipeline/validate.py environments/shop/sandbox.yaml
+curl https://xxx.trycloudflare.com/api/tags
+# Expected: {"models":[{"name":"qwen3:4b-instruct-2507-q4_K_M", ...}]}
 ```
 
-Validation checks for structural integrity, placeholder counts matching parameter definitions, seed column consistency, and endpoint-to-database references.
-
----
-
-## Defining an Environment
-
-An environment is defined by four core files in `environments/<domain_name>/`:
-
-1. **`sandbox.yaml`**: Environment schema, seed records, foreign keys, API routes, SQL queries, and response shapes.
-2. **`tools.py`**: LangChain tool wrappers decorated with `@tool` that interface with endpoint URLs via runtime helpers.
-3. **`_runtime.py`**: Per-environment helper module (`configure`, `api_url`, `call`).
-4. **`prompt.md`**: Domain context and system instructions for the LLM agent.
-
----
-
-## Execution & Grading
-
-### Running the Agent
-
-To launch an agent on a natural language task:
+### 4. Install Python dependencies
 
 ```bash
-python run_agent.py "Cancel order 101, then list pending orders." --env shop
+python -m venv .venv
+source .venv/bin/activate         # Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
-### State-Based Grading
-
-Rather than parsing agent responses, task success is verified directly against the database state after execution:
+### 5. Build the vectorstore (one-time)
 
 ```bash
-python grade.py tasks/shop/cancel_order.yaml
+python scripts/build_index.py --excel "docs/NUST Bank-Product-Knowledge.xlsx"
 ```
 
-**Task Spec Example (`tasks/shop/cancel_order.yaml`):**
-```yaml
-name: cancel_order_101
-env: shop
-db: shop
-input: "Cancel order 101."
-expected_state:
-  orders:
-    - id: 101
-      status: cancelled
-```
+**Expected:** `Excel extraction: extracted=295, added=295, total=295`
 
-### Running the Test Suite
+This step **must** run before `uvicorn`. `rag.py` loads the FAISS index at import time and will fail if the index is missing.
+
+### 6. Run the stack
+
+**Terminal A — FastAPI:**
 
 ```bash
-# Core pipeline integration tests
-python -m pipeline.test_sandbox
+uvicorn src.api_server:app --host 0.0.0.0 --port 8000
+```
 
-# Shop domain verification
-python grade.py tasks/shop/cancel_order.yaml
+**Terminal B — Streamlit:**
 
-# Hospital domain verification
-python grade.py tasks/hospital/schedule_appointment.yaml
+```bash
+python -m streamlit run src/streamlit_app.py
+```
+
+Open `http://localhost:8501`, toggle **Show retrieved context** in the sidebar, and ask:
+
+> What is the minimum deposit for NUST Waqaar Account?
+
+The answer should cite **Rs.1,000** (savings) and **Rs.25,000** (term deposit). The retrieved chunks below should be **NUST Waqaar** chunks, not Sahar/Special Deposit/NAA.
+
+---
+
+## API endpoints
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/health` | GET | Health check |
+| `/query` | POST | Retrieve + generate answer |
+| `/ingest` | POST | Add manual Q&A pairs |
+| `/ingest_excel` | POST | Upload Excel workbook |
+| `/memory/{session_id}` | GET | View conversation turns |
+| `/memory/{session_id}` | DELETE | Clear session memory |
+
+### Example — `/query`
+
+```bash
+curl -X POST http://127.0.0.1:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is the minimum deposit for NUST Waqaar Account?"}'
+```
+
+Response:
+
+```json
+{
+  "answer": "The minimum deposit for the NUST Waqaar Savings Account is Rs. 1,000. For the NUST Waqaar Term Deposit Account, it is Rs. 25,000.",
+  "contexts": [
+    "Product: NUST Waqaar Account\nQuestion: What is the minimum deposit requirement...\nAnswer: ...",
+    "..."
+  ],
+  "session_id": "..."
+}
 ```
 
 ---
 
-## Included Domains
+## Evaluation
 
-### Shop Domain (`environments/shop/`)
-- **Tables**: `customers`, `orders`, `charges`, `shipments`.
-- **Tools**: `list_orders`, `cancel_order`, `charge_customer`, `refund_charge`, `get_shipping_rates`, `create_shipment`.
+```bash
+python evals/run_eval.py
+```
 
-### Hospital Domain (`environments/hospital/`)
-- **Tables**: `departments`, `doctors`, `patients`, `appointments`.
-- **Tools**: `list_doctors`, `schedule_appointment`, `cancel_appointment`.
+This runs 25 test cases (10 in-domain, 5 disambiguation, 5 guardrail, 5 edge) and writes `evals/RESULTS.md`.
 
----
+The eval **reuses** `src.rag` and `src.guardrails` directly — it does not spin up a separate HTTP client or duplicate the retriever. It measures exactly what `/query` serves.
 
-## Known Limitations
+Metrics per case:
 
-- **No Arbitrary SQL**: Agent capabilities are limited to explicitly declared endpoints.
-- **Positional Bindings**: Dual use of a single parameter requires declaring multiple `?` placeholders and bindings.
-- **Dormant `on_conflict`**: Write operations cannot distinguish zero-row updates without dedicated precheck endpoints.
-- **Environment Isolation**: Subprocess environment variables (`SB_API_*`) restrict execution to a single concurrent sandbox per process.
-- **Host Process Scope**: Sandboxes run directly on host processes without container isolation.
+- **Retrieval hit** — does the expected product appear in the retrieved chunks?
+- **Fact hit** — does the answer contain the expected facts?
+- **Refusal correct** — did the system refuse on guardrail cases?
+- **Clarification** — did the system ask a clarifying question when needed?
+- **Hallucinated products** — are there product names in the answer that weren't in the context?
 
----
-
-## Roadmap
-
-- [x] **V2**: Core abstraction for arbitrary multi-domain expansion and database-state assertions.
-- [ ] **V3**: Containerization, process resource limits, non-polluting configuration pass-through, and concurrent environment execution.
-- [ ] **V4**: Automated benchmark evaluation suites across multiple model architectures.
-- [ ] **V5**: Developer tools (CLI, OpenAPI/JSON-Schema export, MCP server interface).
+Current baseline: see `evals/RESULTS.md`.
 
 ---
 
-## Design Principles
+## How the retrieval was fixed
 
-1. **Configuration-driven**: Domain specifics are declared in code-free YAML configurations.
-2. **Generic Core**: `pipeline/` contains zero business domain assumptions.
-3. **Real State**: Real state transitions against real SQLite databases over HTTP endpoints.
-4. **Controlled Capabilities**: Agents act strictly through structured endpoints rather than raw database queries.
-5. **Reproducibility**: Runs start deterministically from identical seed states.
-6. **State Over Prose**: Evaluation measures actual system state changes rather than LLM text output.
+The original pipeline used `all-MiniLM-L6-v2` + plain FAISS. The query `"What is the minimum balance for NUST Waqaar Account?"` returned chunks from **Sahar, Special Deposit, VPBA, NAA, and Roshan Digital** — zero from Waqaar.
+
+The failure before and after:
+
+```
+BEFORE:  "minimum balance for NUST Waqaar Account"
+         │
+         ├─ [1] NUST Sahar Current Account  ✗
+         ├─ [2] NUST Special Deposit       ✗
+         ├─ [3] Value Premium Business     ✗
+         ├─ [4] NUST Asaan Account         ✗
+         └─ [5] Roshan Digital Account     ✗
+              → LLM invents an answer
+
+
+AFTER:   "minimum balance for NUST Waqaar Account"
+         │
+         ├─ [1] NUST Waqaar Account         ✓
+         ├─ [2] NUST Waqaar Account         ✓
+         ├─ [3] NUST Waqaar Account         ✓
+         ├─ [4] NUST Sahar Current Account   (one distractor)
+         └─ [5] NUST Waqaar Account         ✓
+              → LLM cites Rs.1,000 / Rs.25,000
+```
+
+Three changes fixed it:
+
+**1. Upgrade the embedding model**
+
+```python
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"   # was "all-MiniLM-L6-v2"
+```
+
+**2. Add BM25 to the retriever**
+
+```python
+# In src/rag.py
+bm25 = BM25Retriever.from_documents(docs)
+faiss = vec_db.as_retriever(search_kwargs={"k": 4})
+hybrid = EnsembleRetriever(
+    retrievers=[bm25, faiss],
+    weights=[0.5, 0.5],
+)
+```
+
+**3. Embed the product name**
+
+```python
+# In src/embedder.py
+"text": f"Product: {product}\nQuestion: {q}\nAnswer: {a}",
+```
+
+Result: the failing query now ranks Waqaar chunks at positions 1–3, and the LLM returns the correct answer.
+
+---
+
+## Design decisions worth knowing
+
+### Why hybrid retrieval?
+
+Dense retrieval models are biased toward lexical overlap on common words. In a banking FAQ, "minimum balance" appears in **every** product's chunks. Dense retrieval alone cannot distinguish "which product" from "which attribute". BM25 with the right weight gives rare product names the boost they need.
+
+### Why `bge-small-en-v1.5`?
+
+Same size (384-dim, ~90 MB) and same inference speed as `all-MiniLM-L6-v2`, but ~15% better on retrieval benchmarks. No downside.
+
+### Why not `nomic-embed-text` or larger models?
+
+For a 295-chunk corpus, the difference between `bge-small` and larger models is marginal. The next meaningful step would be **larger** only if the corpus grew past ~5,000 chunks, where indexing cost becomes non-trivial and retrieval quality on rare entities matters more.
+
+### Why the defensive `/v1` strip in `rag.py`?
+
+`langchain-ollama`'s `OllamaLLM` uses Ollama's **native** API at `/api/generate`. If `OLLAMA_BASE_URL` ends with `/v1/` (the OpenAI-compatible path), requests hit `/v1/api/generate` and Ollama returns 404. The normalization at the top of `rag.py` strips `/v1` and trailing slashes, so misconfiguration is silently corrected.
+
+### Why append-only ingestion?
+
+`POST /ingest` appends without wiping `all_qa_pairs.json`, because manual entries and re-extractions should be additive. **But**: if you re-run `build_index.py --excel` after the extractor has changed, you'll get duplicates (590 pairs instead of 295). The deduplication signature is `(question, answer, product, sheet)`; if the extractor's `product` mapping changed, the signature changes, and old rows survive. **Wipe `data/all_qa_pairs.json` first when re-extracting.**
+
+---
+
+## Known limitations
+
+1. **Bracket junk in some PLS answers** — `[Semi-Annually | 0.19]` is present but the LLM doesn't read it as a rate. Cosmetic; fixable with a clean-up script on `all_qa_pairs.json`.
+2. **"Any account" queries hallucinate** — the LLM lists 3–5 products not in retrieved context. Fixed by strengthening `SYSTEM_PROMPT` in `rag.py` with explicit "do not use training data" rules.
+3. **Wrapped questions in NUST4Car sheet** — `"9. Can I avail Auto loan...? / Professional?"` merged into Q8's answer. Single-pair issue.
+4. **Colab tunnel is ephemeral** — `trycloudflare.com` URLs change every time `cloudflared` restarts. The `.env` must be updated and `uvicorn` restarted whenever the Colab tab reconnects.
+
+---
+
+## Development workflow
+
+### Rebuild everything from scratch
+
+```bash
+# Wipe
+rm data/all_qa_pairs.json
+rm data/finetuning_data.jsonl
+rm data/finetuning_data_chat.jsonl
+rm -f data/vectorstore/index.faiss data/vectorstore/index.pkl
+
+# Re-extract and rebuild
+python scripts/build_index.py --excel "docs/NUST Bank-Product-Knowledge.xlsx"
+
+# Restart uvicorn so it reloads the new index
+uvicorn src.api_server:app --host 0.0.0.0 --port 8000
+```
+
+### Rebuild vectorstore only (extractor unchanged)
+
+```bash
+python scripts/build_index.py --rebuild
+```
+
+### Debug retrieval without the LLM
+
+```bash
+python scripts/search.py -q "What is the minimum balance for NUST Waqaar Account?" --k 5
+```
+
+Prints the top-5 chunks with `product` and `sheet` metadata. No network call, no LLM.
+
+### Test a single query end-to-end
+
+```bash
+python -c "import requests; r = requests.post('http://127.0.0.1:8000/query', json={'query': 'minimum deposit for NUST Waqaar Account'}); print(r.json()['answer'])"
+```
+
+---
+
+## Requirements
+
+See `requirements.txt`. Key pins:
+
+- `langchain-core==1.2.17`
+- `langchain-community==0.4.1`
+- `langchain-ollama==1.0.1`
+- `langchain-huggingface==1.2.1`
+- `langchain-classic==1.0.1`
+- `sentence-transformers==5.2.3`
+- `faiss-cpu==1.13.2`
+- `fastapi==0.116.1`
+- `streamlit==1.49.1`
+- `markitdown`
+- `rank_bm25`
+- `openpyxl==3.1.5`
+
+---
+
+## Acknowledgments
+
+Built as a course project for **CS416: Large Language Models** at NUST. The Excel dataset is fictional, provided for educational purposes.
+```
+
+Three things to notice about the differences from the previous version:
+
+1. **The repository tree now uses box-drawing characters** (`├──`, `│`, `└──`) with clear alignment, so the hierarchy reads visually in any monospace font. The previous version had no `│` in the branches, so nested items looked like siblings.
+
+2. **Two new ASCII diagrams** — the deployment diagram shows Colab and local as two distinct boxes with the tunnel arrow between them, and the query flow diagram traces a request from Streamlit to Ollama and back. The previous version only had one box diagram.
+
+3. **The "before/after" retrieval diagram** shows the actual 5 chunks in each state, not just prose. That's the diagram most useful to a reader trying to understand *why* the fix mattered.
